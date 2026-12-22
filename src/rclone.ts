@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { type Config, requireSecret, type Space, UserError } from "./state";
 
 export function rclonePath(): string {
@@ -5,9 +6,8 @@ export function rclonePath(): string {
   if (found) return found;
   // winget only updates PATH for new shells.
   const root = `${process.env.LOCALAPPDATA}/Microsoft/WinGet/Packages`;
-  for (const path of new Bun.Glob("Rclone.Rclone_*/*/rclone.exe").scanSync({ cwd: root, absolute: true })) {
-    return path;
-  }
+  const packages = new Bun.Glob("Rclone.Rclone_*/*/rclone.exe");
+  for (const path of existsSync(root) ? packages.scanSync({ cwd: root, absolute: true }) : []) return path;
   throw new UserError("rclone is missing. Run: winget install Rclone.Rclone");
 }
 

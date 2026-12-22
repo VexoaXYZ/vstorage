@@ -90,19 +90,21 @@ export async function requireUploaded(config: Config, space: Space, path = ""): 
   }
 }
 
-/** Reloads one path after a change made outside the drive, which never looks by itself. */
-export async function refreshDrive(config: Config, space: Space, path: string): Promise<void> {
+/**
+ * Reloads what changed outside the drive, which never looks by itself. A file,
+ * or anything that is gone, is covered by reloading the folder it was in.
+ */
+export async function refreshDrive(config: Config, space: Space, path: string, folder: boolean): Promise<void> {
   const parts = path.split("/").filter(Boolean);
+  if (!folder) parts.pop();
   // Parents first: the drive can only reload folders it already knows about.
   for (let depth = 0; depth <= parts.length; depth++) {
     const dir = [space.name, ...parts.slice(0, depth)].join("/");
-    const last = depth === parts.length;
+    const recursive = String(folder && depth === parts.length);
     const reply = await control<{ result: Record<string, string> }>(
-      config, "vfs/refresh", { dir, recursive: String(last) }, 120,
+      config, "vfs/refresh", { dir, recursive }, 120,
     );
-    const state = reply?.result[dir] ?? "OK";
-    // The last part may be a file, or gone. Its parent already covers that.
-    if (state !== "OK" && !(last && path && /not exist|not found|not a directory/i.test(state))) {
+    if (reply && reply.result[dir] !== "OK") {
       console.log("The drive may show an old view. Fix it with: vstorage unmount, then vstorage mount");
       return;
     }

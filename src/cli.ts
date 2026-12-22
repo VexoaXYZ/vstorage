@@ -8,7 +8,7 @@ import {
   startDrive, stopDrive,
 } from "./drive";
 import { ask, askHidden } from "./prompt";
-import { Rclone, remote } from "./rclone";
+import { Rclone, rclonePath, remote } from "./rclone";
 import {
   bucketFor, type Config, findConfig, getSecret, keyCheck, loadConfig, parseLetter, randomKey,
   requireSecret, resolvePath, saveConfig, setSecret, type Space, UserError,
@@ -167,6 +167,7 @@ async function spaceAdd() {
     name, archive: space.archive, encrypted: space.encrypted, ...(key && { keyCheck: keyCheck(key) }),
   };
 
+  rclonePath(); // Fails here if rclone is missing, before anything is created.
   const cloudflare = await client(config);
   await cloudflare.createBucket(bucket, space.archive);
   const next = { ...config, spaces: [...config.spaces, space] };
@@ -329,12 +330,13 @@ async function push() {
   if (!existsSync(source)) throw new UserError(`${source} does not exist.`);
   const { space, path } = resolvePath(config, arg(2, "space"));
   // Like Explorer: a folder keeps its own name inside the target.
-  const target = statSync(source).isDirectory()
+  const folder = statSync(source).isDirectory();
+  const target = folder
     ? [path, basename(source)].filter(Boolean).join("/")
     : path;
   await requireUploaded(config, space, target);
   await new Rclone(config).show(["copy", source, remote("files", space, target), "--create-empty-src-dirs"]);
-  await refreshDrive(config, space, target);
+  await refreshDrive(config, space, folder ? target : `${target}/${basename(source)}`, folder);
   console.log(`Uploaded to ${[space.name, target].filter(Boolean).join("/")}`);
 }
 
@@ -373,7 +375,7 @@ async function rm() {
   if (!kind) throw new UserError(`${space.name}/${path} does not exist.`);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   await rclone.move(kind, from, remote("trash", space, `${stamp}/${path}`));
-  await refreshDrive(config, space, path);
+  await refreshDrive(config, space, path, false);
   console.log(`Moved to trash for ${TRASH_DAYS} days. Undo: vstorage restore "${space.name}/${path}"`);
 }
 
@@ -416,7 +418,7 @@ async function restore() {
       throw new UserError(`${space.name}/${path} exists again. Rename that one first, so nothing is overwritten.`);
     }
     await rclone.move(kind, from, to);
-    await refreshDrive(config, space, path);
+    await refreshDrive(config, space, path, kind === "folder");
     return console.log(`Restored ${space.name}/${path}`);
   }
   throw new UserError(`${space.name}/${path} is not in the trash.`);
