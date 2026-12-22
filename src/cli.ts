@@ -311,7 +311,7 @@ async function push() {
     ? [path, basename(source)].filter(Boolean).join("/")
     : path;
   await new Rclone(config).show(["copy", source, remote("files", space, target), "--create-empty-src-dirs"]);
-  await refreshDrives(config);
+  await refreshDrives(config, space, target);
   console.log(`Uploaded to ${[space.name, target].filter(Boolean).join("/")}`);
 }
 
@@ -349,7 +349,7 @@ async function rm() {
   if (!kind) throw new UserError(`${space.name}/${path} does not exist.`);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   await rclone.move(kind, from, remote("trash", space, `${stamp}/${path}`));
-  await refreshDrives(config);
+  await refreshDrives(config, space, path);
   console.log(`Moved to trash for ${TRASH_DAYS} days. Undo: vstorage restore "${space.name}/${path}"`);
 }
 
@@ -391,7 +391,7 @@ async function restore() {
       throw new UserError(`${space.name}/${path} exists again. Rename that one first, so nothing is overwritten.`);
     }
     await rclone.move(kind, from, to);
-    await refreshDrives(config);
+    await refreshDrives(config, space, path);
     return console.log(`Restored ${space.name}/${path}`);
   }
   throw new UserError(`${space.name}/${path} is not in the trash.`);

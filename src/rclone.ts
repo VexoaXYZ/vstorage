@@ -55,14 +55,18 @@ export async function rcloneEnv(config: Config): Promise<Record<string, string>>
       }
     }
   }
-  if (config.spaces.length) {
-    env.RCLONE_CONFIG_ALL_TYPE = "combine";
-    env.RCLONE_CONFIG_ALL_UPSTREAMS = config.spaces
-      .map((s) => `"${s.name}=${remote("files", s)}"`)
-      .join(" ");
-  }
   return env;
 }
+
+/**
+ * The drive's own remote, which joins every space. It holds no keys, and must
+ * come from a file: rclone names the upload cache after a hash of any settings
+ * passed another way, so adding a space would strand unfinished uploads.
+ */
+export const drivesConfig = (config: Config) => {
+  const upstreams = config.spaces.map((s) => `"${s.name}=${remote("files", s)}"`).join(" ");
+  return `[all]\ntype = combine\nupstreams = ${upstreams}\n`;
+};
 
 async function obscure(value: string): Promise<string> {
   const child = Bun.spawn([rclonePath(), "obscure", "-"], {

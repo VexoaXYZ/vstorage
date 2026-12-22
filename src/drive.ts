@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
-import { rcloneEnv, rclonePath, remote } from "./rclone";
+import { drivesConfig, rcloneEnv, rclonePath } from "./rclone";
 import {
   type Config, getSecret, home, randomKey, requireSecret, setSecret, type Space, UserError,
 } from "./state";
@@ -20,7 +20,7 @@ export const mainDrive = (config: Config): Drive => ({
 export const spaceDrive = (space: Space, letter: string): Drive => ({
   letter,
   label: space.name,
-  remote: remote("files", space),
+  remote: `all:${space.name}`,
 });
 
 export const allDrives = (config: Config): Drive[] => [
@@ -32,15 +32,19 @@ const port = (drive: Drive) => 45_600 + drive.letter.charCodeAt(0);
 const inUse = (drive: Drive) => existsSync(`${drive.letter}:\\`);
 
 /** Talks to the running drive. Returns undefined when it is not running. */
-async function control<T>(drive: Drive, command: string): Promise<T | undefined> {
+async function control<T>(drive: Drive, command: string, body = {}, seconds = 5): Promise<T | undefined> {
   const password = await getSecret("control-password");
   if (!password) return undefined;
   let response: Response;
   try {
     response = await fetch(`http://127.0.0.1:${port(drive)}/${command}`, {
       method: "POST",
-      headers: { Authorization: `Basic ${btoa(`vstorage:${password}`)}` },
-      signal: AbortSignal.timeout(5_000),
+      headers: {
+        Authorization: `Basic ${btoa(`vstorage:${password}`)}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(seconds * 1000),
     });
   } catch (error) {
     if (error instanceof DOMException && error.name === "TimeoutError") {
@@ -76,11 +80,21 @@ export async function driveStatus(drive: Drive): Promise<DriveStatus | undefined
   );
 }
 
-/** Makes changes done outside the drive show up in Explorer straight away. */
-export async function refreshDrives(config: Config): Promise<void> {
-  await Promise.all(
-    allDrives(config).map((drive) => control(drive, "vfs/forget").catch(() => undefined)),
-  );
+/** Reloads one path after a change made outside the drive, which never looks by itself. */
+export async function refreshDrives(config: Config, space: Space, path: string): Promise<void> {
+  const refresh = async (drive: Drive, root: string[]) => {
+    const parts = path.split("/").filter(Boolean);
+    // Parents first: a drive can only reload folders it already knows about.
+    for (let depth = 0; depth <= parts.length; depth++) {
+      const dir = [...root, ...parts.slice(0, depth)].join("/");
+      const recursive = depth === parts.length ? "true" : "false";
+      await control(drive, "vfs/refresh", { recursive, ...(dir && { dir }) }, 120);
+    }
+  };
+  await Promise.all([
+    refresh(mainDrive(config), [space.name]),
+    space.letter && refresh(spaceDrive(space, space.letter), []),
+  ]);
 }
 
 async function until(done: () => boolean, seconds: number): Promise<boolean> {
@@ -102,6 +116,8 @@ export async function startDrive(config: Config, drive: Drive): Promise<void> {
   mkdirSync(home, { recursive: true });
   const logFile = join(home, `drive-${drive.letter}.log`);
   closeSync(openSync(logFile, "w"));
+  const configFile = join(home, "rclone.conf");
+  await Bun.write(configFile, drivesConfig(config));
 
   const child = Bun.spawn(
     [
@@ -111,16 +127,20 @@ export async function startDrive(config: Config, drive: Drive): Promise<void> {
       "--cache-dir", cacheDir,
       "--vfs-cache-max-size", "100Gi",
       "--vfs-cache-min-free-space", "20Gi",
-      "--vfs-cache-max-age", "168h",
+      "--vfs-cache-max-age", "8760h",
       "--vfs-fast-fingerprint",
       "--use-server-modtime",
-      "--dir-cache-time", "1m",
+      // Load the whole folder tree up front and keep it, so browsing never waits on R2.
+      "--vfs-refresh",
+      "--dir-cache-time", "8760h",
+      "--transfers", "16",
       "--rc", "--rc-addr", `127.0.0.1:${port(drive)}`,
       "--log-file", logFile, "--log-level", "NOTICE",
     ],
     {
       env: {
         ...(await rcloneEnv(config)),
+        RCLONE_CONFIG: configFile,
         RCLONE_RC_USER: "vstorage",
         RCLONE_RC_PASS: await requireSecret("control-password"),
       },

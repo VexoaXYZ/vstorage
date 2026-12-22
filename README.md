@@ -45,6 +45,9 @@ Run `vstorage --help` for every command.
 - Files copied to the drive land in the local cache first. Check `vstorage status` before
   deleting your own copy.
 - The local cache holds recently used files unencrypted, including ones from encrypted spaces.
+- The folder tree is loaded when the drive connects and then kept in memory, so browsing is
+  instant. Changes made from another PC or the Cloudflare dashboard show up after
+  `vstorage unmount` and `vstorage mount`.
 - The drive shows upload dates, not original file dates.
 - Run `vstorage mount` from a normal terminal. Explorer cannot see drives connected by an
   elevated one.
