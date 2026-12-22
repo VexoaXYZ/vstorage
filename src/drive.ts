@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { driveConfig, rcloneEnv, rclonePath } from "./rclone";
 import {
@@ -35,6 +35,8 @@ async function control<T>(config: Config, command: string, body = {}, seconds = 
   return (await response.json()) as T;
 }
 
+export const isRunning = async (config: Config) => !!(await control(config, "rc/noop"));
+
 export interface DriveStatus {
   pending: number;
   failed: number;
@@ -42,29 +44,49 @@ export interface DriveStatus {
 }
 
 export async function driveStatus(config: Config): Promise<DriveStatus | undefined> {
-  const stats = await control<{
-    diskCache: {
-      uploadsInProgress: number;
-      uploadsQueued: number;
-      erroredFiles: number;
-      bytesUsed: number;
-    };
-  }>(config, "vfs/stats");
+  const stats = await control<{ diskCache: { erroredFiles: number; bytesUsed: number } }>(config, "vfs/stats");
   return (
     stats && {
-      pending: stats.diskCache.uploadsInProgress + stats.diskCache.uploadsQueued,
+      pending: await countUnsent(config),
       failed: stats.diskCache.erroredFiles,
       cacheBytes: stats.diskCache.bytesUsed,
     }
   );
 }
 
+/**
+ * Counts files that are not safely in R2 yet. rclone marks them on disk, which
+ * also covers files still being written and ones left over from a crash.
+ */
+export async function countUnsent(config: Config, path = ""): Promise<number> {
+  const root = join(config.cacheDir, config.letter, "vfsMeta", "all", path);
+  if (!existsSync(root)) return 0;
+  const markers = statSync(root).isFile()
+    ? [root]
+    : readdirSync(root, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => join(entry.parentPath, entry.name));
+  let unsent = 0;
+  for (let i = 0; i < markers.length; i += 200) {
+    const batch = await Promise.all(markers.slice(i, i + 200).map(isUnsent));
+    unsent += batch.filter(Boolean).length;
+  }
+  return unsent;
+}
+
+async function isUnsent(marker: string): Promise<boolean> {
+  try {
+    return (JSON.parse(await Bun.file(marker).text()) as { Dirty: boolean }).Dirty;
+  } catch {
+    // Unreadable means it is being written right now, unless it was just removed.
+    return existsSync(marker);
+  }
+}
+
 /** Stops a change made outside the drive from racing an upload of the same files. */
-export async function requireUploaded(config: Config, space: Space, path: string): Promise<void> {
-  const result = await control<{ queue: { name: string }[] }>(config, "vfs/queue");
-  const target = [space.name, path].filter(Boolean).join("/").toLowerCase();
-  if (result?.queue.some(({ name }) => `${name.toLowerCase()}/`.startsWith(`${target}/`))) {
-    throw new UserError("Files there are still uploading. Try again when vstorage status is clear.");
+export async function requireUploaded(config: Config, space: Space, path = ""): Promise<void> {
+  if (await countUnsent(config, join(space.name, path))) {
+    throw new UserError("Files there are still uploading. Keep the drive connected and check: vstorage status");
   }
 }
 
@@ -78,8 +100,9 @@ export async function refreshDrive(config: Config, space: Space, path: string): 
     const reply = await control<{ result: Record<string, string> }>(
       config, "vfs/refresh", { dir, recursive: String(last) }, 120,
     );
+    const state = reply?.result[dir] ?? "OK";
     // The last part may be a file, or gone. Its parent already covers that.
-    if (reply && !last && reply.result[dir] !== "OK") {
+    if (state !== "OK" && !(last && path && /not exist|not found|not a directory/i.test(state))) {
       console.log("The drive may show an old view. Fix it with: vstorage unmount, then vstorage mount");
       return;
     }
@@ -96,7 +119,7 @@ async function until(done: () => boolean, seconds: number): Promise<boolean> {
 }
 
 export async function startDrive(config: Config): Promise<void> {
-  if (await driveStatus(config)) return waitUntilReady(config);
+  if (await isRunning(config)) return waitUntilReady(config);
   if (inUse(config.letter)) throw new UserError(`${config.letter}: is already used by something else.`);
   if (!(await getSecret("control-password"))) await setSecret("control-password", randomKey());
 
@@ -174,7 +197,12 @@ export async function addShortcut(config: Config, space: Space, letter: string):
   }
 }
 
-export const removeShortcut = (letter: string) => subst(`${letter}:`, "/D");
+/** Leaves the letter alone if it has since been pointed somewhere else. */
+export async function removeShortcut(config: Config, space: Space, letter: string): Promise<void> {
+  const list = await new Response(Bun.spawn(["subst.exe"], { stdout: "pipe", windowsHide: true }).stdout).text();
+  const ours = `${letter}:\\: => ${config.letter}:\\${space.name}`.toLowerCase();
+  if (list.toLowerCase().split(/\r?\n/).includes(ours)) await subst(`${letter}:`, "/D");
+}
 
 const subst = async (...args: string[]) =>
   (await Bun.spawn(["subst.exe", ...args], { stdio: ["ignore", "ignore", "ignore"] }).exited) === 0;

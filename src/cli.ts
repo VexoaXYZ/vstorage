@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 import { existsSync, statfsSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Cloudflare, TRASH_DAYS } from "./cloudflare";
 import {
-  addShortcut, DRIVE_LABEL, driveStatus, refreshDrive, removeShortcut, requireUploaded, setAutostart,
+  addShortcut, countUnsent, DRIVE_LABEL, driveStatus, isRunning, refreshDrive, removeShortcut, requireUploaded, setAutostart,
   startDrive, stopDrive,
 } from "./drive";
 import { ask, askHidden } from "./prompt";
@@ -139,7 +139,7 @@ async function login() {
 
 /** Restarts a running drive so it picks up a changed list of spaces. */
 async function reconnect(config: Config) {
-  if (!(await driveStatus(config))) return;
+  if (!(await isRunning(config))) return;
   if (!(await stopDrive(config))) {
     console.log(`Files are still uploading, so ${config.letter}: was left alone. Later run: vstorage unmount, then vstorage mount`);
     return;
@@ -219,16 +219,14 @@ async function spaceList() {
 async function spaceRemove() {
   const config = await loadConfig();
   const { space } = resolvePath(config, arg(2, "space name"));
-  const running = await driveStatus(config);
-  if (!running && existsSync(join(config.cacheDir, config.letter, "vfsMeta", "all", space.name))) {
-    throw new UserError("Run vstorage mount first, so unfinished uploads are not missed.");
-  }
+  const running = await isRunning(config);
   // The drive goes first, so nothing can still be on its way into the space.
   if (!(await stopDrive(config))) throw new UserError(`${config.letter}: is still uploading.`);
   let next = config;
   try {
+    await requireUploaded(config, space);
     await deleteSpace(config, space);
-    if (space.letter) await removeShortcut(space.letter);
+    if (space.letter) await removeShortcut(config, space, space.letter);
     next = { ...config, spaces: config.spaces.filter((s) => s !== space) };
     await saveConfig(next);
     console.log(`Removed ${space.name}.`);
@@ -284,7 +282,7 @@ async function unmount() {
   if (!(await stopDrive(config))) {
     throw new UserError(`${config.letter}: is still uploading. Check: vstorage status`);
   }
-  for (const space of config.spaces) if (space.letter) await removeShortcut(space.letter);
+  for (const space of config.spaces) if (space.letter) await removeShortcut(config, space, space.letter);
   console.log(`${config.letter}: is disconnected.`);
 }
 
@@ -293,7 +291,7 @@ async function link() {
   const { space } = resolvePath(config, arg(1, "space"));
   const letter = parseLetter(arg(2, "drive letter"));
   if (space.letter) throw new UserError(`${space.name} already has ${space.letter}:`);
-  if (!(await driveStatus(config))) throw new UserError("Connect the drive first: vstorage mount");
+  if (!(await isRunning(config))) throw new UserError("Connect the drive first: vstorage mount");
   await addShortcut(config, space, letter);
   space.letter = letter;
   await saveConfig(config);
@@ -304,7 +302,7 @@ async function unlink() {
   const config = await loadConfig();
   const { space } = resolvePath(config, arg(1, "space"));
   if (!space.letter) throw new UserError(`${space.name} has no letter of its own.`);
-  await removeShortcut(space.letter);
+  await removeShortcut(config, space, space.letter);
   delete space.letter;
   await saveConfig(config);
   console.log(`${space.name} is only on ${config.letter}: now.`);
@@ -313,7 +311,11 @@ async function unlink() {
 async function status() {
   const config = await loadConfig();
   const state = await driveStatus(config);
-  if (!state) return console.log(`${config.letter}: is not connected. Run: vstorage mount`);
+  if (!state) {
+    const unsent = await countUnsent(config);
+    const waiting = unsent ? ` ${unsent} files are waiting to upload.` : "";
+    return console.log(`${config.letter}: is not connected.${waiting} Run: vstorage mount`);
+  }
   const uploads = state.pending
     ? `${state.pending} still uploading, keep your local copies`
     : "everything uploaded";
