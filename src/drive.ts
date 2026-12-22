@@ -1,43 +1,22 @@
 import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
-import { drivesConfig, rcloneEnv, rclonePath } from "./rclone";
+import { driveConfig, rcloneEnv, rclonePath } from "./rclone";
 import {
   type Config, getSecret, home, randomKey, requireSecret, setSecret, type Space, UserError,
 } from "./state";
 
-export interface Drive {
-  letter: string;
-  label: string;
-  remote: string;
-}
+export const DRIVE_LABEL = "Vexoa Storage";
 
-export const mainDrive = (config: Config): Drive => ({
-  letter: config.letter,
-  label: "Vexoa Storage",
-  remote: "all:",
-});
-
-export const spaceDrive = (space: Space, letter: string): Drive => ({
-  letter,
-  label: space.name,
-  remote: `all:${space.name}`,
-});
-
-export const allDrives = (config: Config): Drive[] => [
-  ...(config.spaces.length ? [mainDrive(config)] : []),
-  ...config.spaces.flatMap((s) => (s.letter ? [spaceDrive(s, s.letter)] : [])),
-];
-
-const port = (drive: Drive) => 45_600 + drive.letter.charCodeAt(0);
-const inUse = (drive: Drive) => existsSync(`${drive.letter}:\\`);
+const port = (config: Config) => 45_600 + config.letter.charCodeAt(0);
+const inUse = (letter: string) => existsSync(`${letter}:\\`);
 
 /** Talks to the running drive. Returns undefined when it is not running. */
-async function control<T>(drive: Drive, command: string, body = {}, seconds = 5): Promise<T | undefined> {
+async function control<T>(config: Config, command: string, body = {}, seconds = 5): Promise<T | undefined> {
   const password = await getSecret("control-password");
   if (!password) return undefined;
   let response: Response;
   try {
-    response = await fetch(`http://127.0.0.1:${port(drive)}/${command}`, {
+    response = await fetch(`http://127.0.0.1:${port(config)}/${command}`, {
       method: "POST",
       headers: {
         Authorization: `Basic ${btoa(`vstorage:${password}`)}`,
@@ -48,7 +27,7 @@ async function control<T>(drive: Drive, command: string, body = {}, seconds = 5)
     });
   } catch (error) {
     if (error instanceof DOMException && error.name === "TimeoutError") {
-      throw new UserError(`${drive.letter}: is not responding.`);
+      throw new UserError(`${config.letter}: is not responding.`);
     }
     return undefined;
   }
@@ -62,7 +41,7 @@ export interface DriveStatus {
   cacheBytes: number;
 }
 
-export async function driveStatus(drive: Drive): Promise<DriveStatus | undefined> {
+export async function driveStatus(config: Config): Promise<DriveStatus | undefined> {
   const stats = await control<{
     diskCache: {
       uploadsInProgress: number;
@@ -70,7 +49,7 @@ export async function driveStatus(drive: Drive): Promise<DriveStatus | undefined
       erroredFiles: number;
       bytesUsed: number;
     };
-  }>(drive, "vfs/stats");
+  }>(config, "vfs/stats");
   return (
     stats && {
       pending: stats.diskCache.uploadsInProgress + stats.diskCache.uploadsQueued,
@@ -80,21 +59,31 @@ export async function driveStatus(drive: Drive): Promise<DriveStatus | undefined
   );
 }
 
+/** Stops a change made outside the drive from racing an upload of the same files. */
+export async function requireUploaded(config: Config, space: Space, path: string): Promise<void> {
+  const result = await control<{ queue: { name: string }[] }>(config, "vfs/queue");
+  const target = [space.name, path].filter(Boolean).join("/").toLowerCase();
+  if (result?.queue.some(({ name }) => `${name.toLowerCase()}/`.startsWith(`${target}/`))) {
+    throw new UserError("Files there are still uploading. Try again when vstorage status is clear.");
+  }
+}
+
 /** Reloads one path after a change made outside the drive, which never looks by itself. */
-export async function refreshDrives(config: Config, space: Space, path: string): Promise<void> {
-  const refresh = async (drive: Drive, root: string[]) => {
-    const parts = path.split("/").filter(Boolean);
-    // Parents first: a drive can only reload folders it already knows about.
-    for (let depth = 0; depth <= parts.length; depth++) {
-      const dir = [...root, ...parts.slice(0, depth)].join("/");
-      const recursive = depth === parts.length ? "true" : "false";
-      await control(drive, "vfs/refresh", { recursive, ...(dir && { dir }) }, 120);
+export async function refreshDrive(config: Config, space: Space, path: string): Promise<void> {
+  const parts = path.split("/").filter(Boolean);
+  // Parents first: the drive can only reload folders it already knows about.
+  for (let depth = 0; depth <= parts.length; depth++) {
+    const dir = [space.name, ...parts.slice(0, depth)].join("/");
+    const last = depth === parts.length;
+    const reply = await control<{ result: Record<string, string> }>(
+      config, "vfs/refresh", { dir, recursive: String(last) }, 120,
+    );
+    // The last part may be a file, or gone. Its parent already covers that.
+    if (reply && !last && reply.result[dir] !== "OK") {
+      console.log("The drive may show an old view. Fix it with: vstorage unmount, then vstorage mount");
+      return;
     }
-  };
-  await Promise.all([
-    refresh(mainDrive(config), [space.name]),
-    space.letter && refresh(spaceDrive(space, space.letter), []),
-  ]);
+  }
 }
 
 async function until(done: () => boolean, seconds: number): Promise<boolean> {
@@ -106,23 +95,23 @@ async function until(done: () => boolean, seconds: number): Promise<boolean> {
   return false;
 }
 
-export async function startDrive(config: Config, drive: Drive): Promise<void> {
-  if (await driveStatus(drive)) return;
-  if (inUse(drive)) throw new UserError(`${drive.letter}: is already used by something else.`);
+export async function startDrive(config: Config): Promise<void> {
+  if (await driveStatus(config)) return waitUntilReady(config);
+  if (inUse(config.letter)) throw new UserError(`${config.letter}: is already used by something else.`);
   if (!(await getSecret("control-password"))) await setSecret("control-password", randomKey());
 
-  const cacheDir = join(config.cacheDir, drive.letter);
+  const cacheDir = join(config.cacheDir, config.letter);
   mkdirSync(cacheDir, { recursive: true });
   mkdirSync(home, { recursive: true });
-  const logFile = join(home, `drive-${drive.letter}.log`);
+  const logFile = join(home, `drive-${config.letter}.log`);
   closeSync(openSync(logFile, "w"));
   const configFile = join(home, "rclone.conf");
-  await Bun.write(configFile, drivesConfig(config));
+  await Bun.write(configFile, driveConfig(config));
 
   const child = Bun.spawn(
     [
-      rclonePath(), "mount", drive.remote, `${drive.letter}:`,
-      "--volname", drive.label,
+      rclonePath(), "mount", "all:", `${config.letter}:`,
+      "--volname", DRIVE_LABEL,
       "--vfs-cache-mode", "full",
       "--cache-dir", cacheDir,
       "--vfs-cache-max-size", "100Gi",
@@ -134,7 +123,7 @@ export async function startDrive(config: Config, drive: Drive): Promise<void> {
       "--vfs-refresh",
       "--dir-cache-time", "8760h",
       "--transfers", "16",
-      "--rc", "--rc-addr", `127.0.0.1:${port(drive)}`,
+      "--rc", "--rc-addr", `127.0.0.1:${port(config)}`,
       "--log-file", logFile, "--log-level", "NOTICE",
     ],
     {
@@ -151,26 +140,44 @@ export async function startDrive(config: Config, drive: Drive): Promise<void> {
   );
   child.unref();
 
-  const ready = await until(() => child.exitCode !== null || inUse(drive), 30);
-  if (!ready || child.exitCode !== null) {
-    child.kill();
-    const log = (await Bun.file(logFile).text()).trim().split(/\r?\n/).slice(-3).join("\n");
-    throw new UserError(`${drive.letter}: did not start.\n${log}`);
+  await waitUntilReady(config, () => child.exitCode !== null);
+}
+
+/** Checking a big upload cache can take minutes, so a live process is never cut short. */
+async function waitUntilReady(config: Config, stopped = () => false): Promise<void> {
+  const settled = await until(() => stopped() || inUse(config.letter), 300);
+  if (!settled) throw new UserError(`${config.letter}: is still starting. Check: vstorage status`);
+  if (stopped()) {
+    const log = await Bun.file(join(home, `drive-${config.letter}.log`)).text();
+    throw new UserError(`${config.letter}: did not start.\n${log.trim().split(/\r?\n/).slice(-3).join("\n")}`);
   }
 }
 
 /** Returns false when files are still uploading, and leaves the drive alone. */
-export async function stopDrive(drive: Drive): Promise<boolean> {
-  const status = await driveStatus(drive);
+export async function stopDrive(config: Config): Promise<boolean> {
+  const status = await driveStatus(config);
   if (!status) return true;
   if (status.pending) return false;
   // rclone may close the connection before it answers.
-  await control(drive, "core/quit").catch(() => undefined);
-  if (!(await until(() => !inUse(drive), 20))) {
-    throw new UserError(`${drive.letter}: did not disconnect. Close any files open on it.`);
+  await control(config, "core/quit").catch(() => undefined);
+  if (!(await until(() => !inUse(config.letter), 20))) {
+    throw new UserError(`${config.letter}: did not disconnect. Close any files open on it.`);
   }
   return true;
 }
+
+/** Points a letter at a space's folder, so both show the same drive. */
+export async function addShortcut(config: Config, space: Space, letter: string): Promise<void> {
+  if (inUse(letter)) throw new UserError(`${letter}: is already used by something else.`);
+  if (!(await subst(`${letter}:`, `${config.letter}:\\${space.name}`))) {
+    throw new UserError(`Could not set up ${letter}:`);
+  }
+}
+
+export const removeShortcut = (letter: string) => subst(`${letter}:`, "/D");
+
+const subst = async (...args: string[]) =>
+  (await Bun.spawn(["subst.exe", ...args], { stdio: ["ignore", "ignore", "ignore"] }).exited) === 0;
 
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 

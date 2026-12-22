@@ -25,10 +25,13 @@ export function remote(kind: "files" | "trash", space: Space, path = ""): string
  * Builds rclone's whole config as environment variables, so keys never reach
  * a config file or a command line.
  */
-export async function rcloneEnv(config: Config): Promise<Record<string, string>> {
-  const token = await requireSecret("api-token");
+export async function rcloneEnv(config: Config, newToken?: string): Promise<Record<string, string>> {
+  const token = newToken ?? (await requireSecret("api-token"));
   const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+    // Settings from the user's own rclone must not change where we read and write.
+    ...Object.fromEntries(
+      Object.entries(process.env as Record<string, string>).filter(([key]) => !/^RCLONE_/i.test(key)),
+    ),
     RCLONE_CONFIG: "NUL",
     RCLONE_CONFIG_R2_TYPE: "s3",
     RCLONE_CONFIG_R2_PROVIDER: "Cloudflare",
@@ -63,7 +66,7 @@ export async function rcloneEnv(config: Config): Promise<Record<string, string>>
  * come from a file: rclone names the upload cache after a hash of any settings
  * passed another way, so adding a space would strand unfinished uploads.
  */
-export const drivesConfig = (config: Config) => {
+export const driveConfig = (config: Config) => {
   const upstreams = config.spaces.map((s) => `"${s.name}=${remote("files", s)}"`).join(" ");
   return `[all]\ntype = combine\nupstreams = ${upstreams}\n`;
 };
@@ -86,11 +89,15 @@ export interface Result {
 }
 
 export class Rclone {
-  constructor(private config: Config) {}
+  /** Pass a token to use one that is not saved yet. */
+  constructor(
+    private config: Config,
+    private token?: string,
+  ) {}
 
   async try(args: string[], stdin?: string): Promise<Result> {
     const child = Bun.spawn([rclonePath(), ...args], {
-      env: await rcloneEnv(this.config),
+      env: await rcloneEnv(this.config, this.token),
       stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
       stdout: "pipe",
       stderr: "pipe",

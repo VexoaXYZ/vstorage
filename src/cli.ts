@@ -1,10 +1,11 @@
 #!/usr/bin/env bun
 import { existsSync, statfsSync, statSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Cloudflare, TRASH_DAYS } from "./cloudflare";
 import {
-  allDrives, driveStatus, mainDrive, refreshDrives, setAutostart, spaceDrive, startDrive, stopDrive,
+  addShortcut, DRIVE_LABEL, driveStatus, refreshDrive, removeShortcut, requireUploaded, setAutostart,
+  startDrive, stopDrive,
 } from "./drive";
 import { ask, askHidden } from "./prompt";
 import { Rclone, remote } from "./rclone";
@@ -23,7 +24,7 @@ const HELP = `vstorage: Cloudflare R2 as a drive
   vstorage unmount                     Disconnect it (--no-autostart to keep it off)
   vstorage link <space> <X:>           Give a space its own letter
   vstorage unlink <space>              Take that letter away
-  vstorage status                      Drives and files still uploading
+  vstorage status                      Whether everything is uploaded
 
   vstorage push <path> <space/folder>  Upload a file or folder
   vstorage pull <space/path> <folder>  Download a file or folder
@@ -101,42 +102,49 @@ async function login() {
   const accessKeyId = await cloudflare.verifyToken();
   const buckets = await cloudflare.listBuckets();
 
-  await setSecret("api-token", token);
   const config: Config = {
     accountId, accessKeyId, cacheDir, letter: previous?.letter ?? "V", spaces: [],
   };
   // Spaces describe themselves, so a new PC finds them again.
-  const rclone = new Rclone(config);
-  let check: string | undefined;
+  const rclone = new Rclone(config, token);
+  const checks = new Set<string>();
   for (const bucket of buckets) {
-    const manifest = JSON.parse(await rclone.run(["cat", `r2:${bucket}/${MANIFEST}`])) as Manifest;
+    const file = `r2:${bucket}/${MANIFEST}`;
+    if (!(await rclone.kind(file))) {
+      console.log(`Skipped ${bucket}: it has no ${MANIFEST}.`);
+      continue;
+    }
+    const manifest = JSON.parse(await rclone.run(["cat", file])) as Manifest;
+    if (bucketFor(manifest.name) !== bucket) throw new UserError(`${bucket} has a ${MANIFEST} for another space.`);
     const letter = previous?.spaces.find((s) => s.bucket === bucket)?.letter;
-    check ??= manifest.keyCheck;
+    if (manifest.keyCheck) checks.add(manifest.keyCheck);
     config.spaces.push({
       name: manifest.name, bucket, archive: manifest.archive, encrypted: manifest.encrypted,
       ...(letter && { letter }),
     });
   }
-  if (check) {
+  if (checks.size) {
+    const opensAll = (key: string) => [...checks].every((check) => check === keyCheck(key));
     let key = await getSecret("recovery-key");
-    if (!key || keyCheck(key) !== check) key = await askHidden("Recovery key (hidden)");
-    if (keyCheck(key) !== check) {
+    if (!key || !opensAll(key)) key = await askHidden("Recovery key (hidden)");
+    if (!opensAll(key)) {
       throw new UserError("That recovery key does not match your encrypted spaces.");
     }
     await setSecret("recovery-key", key);
   }
+  await setSecret("api-token", token);
   await saveConfig(config);
   console.log(`Signed in. Spaces found: ${config.spaces.map((s) => s.name).join(", ") || "none yet"}`);
 }
 
+/** Restarts a running drive so it picks up a changed list of spaces. */
 async function reconnect(config: Config) {
-  const drive = mainDrive(config);
-  if (!(await driveStatus(drive))) return;
-  if (!(await stopDrive(drive))) {
-    console.log(`Files are still uploading, so ${drive.letter}: was left alone. Later run: vstorage unmount, then vstorage mount`);
+  if (!(await driveStatus(config))) return;
+  if (!(await stopDrive(config))) {
+    console.log(`Files are still uploading, so ${config.letter}: was left alone. Later run: vstorage unmount, then vstorage mount`);
     return;
   }
-  if (config.spaces.length) await startDrive(config, drive);
+  await startDrive(config);
 }
 
 async function spaceAdd() {
@@ -148,6 +156,9 @@ async function spaceAdd() {
 
   let key = space.encrypted ? await getSecret("recovery-key") : undefined;
   const newKey = space.encrypted && !key;
+  if (newKey && config.spaces.some((s) => s.encrypted)) {
+    throw new UserError("The key for your encrypted spaces is missing. Run: vstorage login");
+  }
   if (newKey) {
     key = randomKey();
     await setSecret("recovery-key", key);
@@ -208,6 +219,25 @@ async function spaceList() {
 async function spaceRemove() {
   const config = await loadConfig();
   const { space } = resolvePath(config, arg(2, "space name"));
+  const running = await driveStatus(config);
+  if (!running && existsSync(join(config.cacheDir, config.letter, "vfsMeta", "all", space.name))) {
+    throw new UserError("Run vstorage mount first, so unfinished uploads are not missed.");
+  }
+  // The drive goes first, so nothing can still be on its way into the space.
+  if (!(await stopDrive(config))) throw new UserError(`${config.letter}: is still uploading.`);
+  let next = config;
+  try {
+    await deleteSpace(config, space);
+    if (space.letter) await removeShortcut(space.letter);
+    next = { ...config, spaces: config.spaces.filter((s) => s !== space) };
+    await saveConfig(next);
+    console.log(`Removed ${space.name}.`);
+  } finally {
+    if (running && next.spaces.length) await startDrive(next);
+  }
+}
+
+async function deleteSpace(config: Config, space: Space) {
   const rclone = new Rclone(config);
   for (const kind of ["files", "trash"] as const) {
     const at = `r2:${space.bucket}/${kind}`;
@@ -215,35 +245,35 @@ async function spaceRemove() {
       throw new UserError(`${space.name} still has files${kind === "trash" ? " in its trash" : ""}, so it was kept.`);
     }
   }
-  if (space.letter && !(await stopDrive(spaceDrive(space, space.letter)))) {
-    throw new UserError(`${space.letter}: is still uploading.`);
-  }
+  const file = `r2:${space.bucket}/${MANIFEST}`;
+  const manifest = await rclone.run(["cat", file]);
   for (const kind of ["files", "trash"]) await rclone.try(["rmdirs", `r2:${space.bucket}/${kind}`]);
-  await rclone.run(["deletefile", `r2:${space.bucket}/${MANIFEST}`]);
-  await (await client(config)).deleteBucket(space.bucket);
-  const next = { ...config, spaces: config.spaces.filter((s) => s !== space) };
-  await saveConfig(next);
-  console.log(`Removed ${space.name}.`);
-  await reconnect(next);
+  await rclone.run(["deletefile", file]);
+  try {
+    await (await client(config)).deleteBucket(space.bucket);
+  } catch (error) {
+    await rclone.run(["rcat", file], manifest);
+    throw error;
+  }
 }
 
 async function mount() {
   const config = await loadConfig();
-  const drives = allDrives(config);
-  if (!drives.length) throw new UserError("Add a space first: vstorage space add <name>");
+  if (!config.spaces.length) throw new UserError("Add a space first: vstorage space add <name>");
   // At sign-in the network can take a while to come up.
   const attempts = flags["at-login"] ? 10 : 1;
-  for (const drive of drives) {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await startDrive(config, drive);
-        break;
-      } catch (error) {
-        if (attempt >= attempts) throw error;
-        await Bun.sleep(10_000);
-      }
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await startDrive(config);
+      break;
+    } catch (error) {
+      if (attempt >= attempts) throw error;
+      await Bun.sleep(10_000);
     }
-    console.log(`${drive.letter}: is connected (${drive.label}).`);
+  }
+  console.log(`${config.letter}: is connected (${DRIVE_LABEL}).`);
+  for (const space of config.spaces) {
+    if (space.letter && !existsSync(`${space.letter}:\\`)) await addShortcut(config, space, space.letter);
   }
   if (!flags["at-login"]) await setAutostart(true);
 }
@@ -251,12 +281,11 @@ async function mount() {
 async function unmount() {
   const config = await loadConfig();
   if (flags["no-autostart"]) await setAutostart(false);
-  for (const drive of allDrives(config)) {
-    if (!(await stopDrive(drive))) {
-      throw new UserError(`${drive.letter}: is still uploading. Check: vstorage status`);
-    }
-    console.log(`${drive.letter}: is disconnected.`);
+  if (!(await stopDrive(config))) {
+    throw new UserError(`${config.letter}: is still uploading. Check: vstorage status`);
   }
+  for (const space of config.spaces) if (space.letter) await removeShortcut(space.letter);
+  console.log(`${config.letter}: is disconnected.`);
 }
 
 async function link() {
@@ -264,10 +293,8 @@ async function link() {
   const { space } = resolvePath(config, arg(1, "space"));
   const letter = parseLetter(arg(2, "drive letter"));
   if (space.letter) throw new UserError(`${space.name} already has ${space.letter}:`);
-  if (letter === config.letter || config.spaces.some((s) => s.letter === letter)) {
-    throw new UserError(`${letter}: is already used by vstorage.`);
-  }
-  await startDrive(config, spaceDrive(space, letter));
+  if (!(await driveStatus(config))) throw new UserError("Connect the drive first: vstorage mount");
+  await addShortcut(config, space, letter);
   space.letter = letter;
   await saveConfig(config);
   console.log(`${space.name} is on ${letter}:`);
@@ -277,9 +304,7 @@ async function unlink() {
   const config = await loadConfig();
   const { space } = resolvePath(config, arg(1, "space"));
   if (!space.letter) throw new UserError(`${space.name} has no letter of its own.`);
-  if (!(await stopDrive(spaceDrive(space, space.letter)))) {
-    throw new UserError(`${space.letter}: is still uploading.`);
-  }
+  await removeShortcut(space.letter);
   delete space.letter;
   await saveConfig(config);
   console.log(`${space.name} is only on ${config.letter}: now.`);
@@ -287,18 +312,13 @@ async function unlink() {
 
 async function status() {
   const config = await loadConfig();
-  for (const drive of allDrives(config)) {
-    const state = await driveStatus(drive);
-    if (!state) {
-      console.log(`${drive.letter}: ${drive.label}: not connected`);
-      continue;
-    }
-    const uploads = state.pending
-      ? `${state.pending} still uploading, keep your local copies`
-      : "everything uploaded";
-    const failed = state.failed ? `, ${state.failed} failed` : "";
-    console.log(`${drive.letter}: ${drive.label}: ${uploads}${failed}, cache ${size(state.cacheBytes)}`);
-  }
+  const state = await driveStatus(config);
+  if (!state) return console.log(`${config.letter}: is not connected. Run: vstorage mount`);
+  const uploads = state.pending
+    ? `${state.pending} still uploading, keep your local copies`
+    : "everything uploaded";
+  const failed = state.failed ? `, ${state.failed} failed` : "";
+  console.log(`${config.letter}: ${DRIVE_LABEL}: ${uploads}${failed}, cache ${size(state.cacheBytes)}`);
 }
 
 async function push() {
@@ -310,8 +330,9 @@ async function push() {
   const target = statSync(source).isDirectory()
     ? [path, basename(source)].filter(Boolean).join("/")
     : path;
+  await requireUploaded(config, space, target);
   await new Rclone(config).show(["copy", source, remote("files", space, target), "--create-empty-src-dirs"]);
-  await refreshDrives(config, space, target);
+  await refreshDrive(config, space, target);
   console.log(`Uploaded to ${[space.name, target].filter(Boolean).join("/")}`);
 }
 
@@ -343,13 +364,14 @@ async function rm() {
   const config = await loadConfig();
   const { space, path } = resolvePath(config, arg(1, "space path"));
   if (!path) throw new UserError("Name a file or folder inside the space.");
+  await requireUploaded(config, space, path);
   const rclone = new Rclone(config);
   const from = remote("files", space, path);
   const kind = await rclone.kind(from);
   if (!kind) throw new UserError(`${space.name}/${path} does not exist.`);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   await rclone.move(kind, from, remote("trash", space, `${stamp}/${path}`));
-  await refreshDrives(config, space, path);
+  await refreshDrive(config, space, path);
   console.log(`Moved to trash for ${TRASH_DAYS} days. Undo: vstorage restore "${space.name}/${path}"`);
 }
 
@@ -381,6 +403,7 @@ async function restore() {
   const config = await loadConfig();
   const { space, path } = resolvePath(config, arg(1, "space path"));
   if (!path) throw new UserError("Name a file or folder inside the space.");
+  await requireUploaded(config, space, path);
   const rclone = new Rclone(config);
   const to = remote("files", space, path);
   for (const stamp of await trashStamps(rclone, space)) {
@@ -391,7 +414,7 @@ async function restore() {
       throw new UserError(`${space.name}/${path} exists again. Rename that one first, so nothing is overwritten.`);
     }
     await rclone.move(kind, from, to);
-    await refreshDrives(config, space, path);
+    await refreshDrive(config, space, path);
     return console.log(`Restored ${space.name}/${path}`);
   }
   throw new UserError(`${space.name}/${path} is not in the trash.`);
