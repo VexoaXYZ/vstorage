@@ -146,13 +146,15 @@ async function login() {
   await setSecret("api-token", token);
   await saveConfig(config);
   console.log(`Signed in. Spaces found: ${config.spaces.map((s) => s.name).join(", ") || "none yet"}`);
+  await reconnect(config);
 }
 
-/** Restarts a running drive so it picks up a changed list of spaces. */
+/** Restarts a running drive so it picks up changed spaces or a new token. */
 async function reconnect(config: Config) {
   if (!(await isRunning(config))) return;
   if (!(await stopDrive(config))) {
     console.log(`Files are still uploading, so ${config.letter}: was left alone. Later run: vstorage unmount, then vstorage mount`);
+    console.log("If they never finish, restart the PC. They carry on from the cache.");
     return;
   }
   await startDrive(config);
