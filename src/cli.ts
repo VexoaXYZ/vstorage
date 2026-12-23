@@ -154,7 +154,7 @@ async function reconnect(config: Config) {
   if (!(await isRunning(config))) return;
   if (!(await stopDrive(config))) {
     console.log(`Files are still uploading, so ${config.letter}: was left alone. Later run: vstorage unmount, then vstorage mount`);
-    console.log("If they never finish, restart the PC. They carry on from the cache.");
+    console.log("If they never finish, restart the PC. Uploads for the spaces in vstorage space list then carry on.");
     return;
   }
   await startDrive(config);

@@ -1,11 +1,13 @@
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { driveConfig, rcloneEnv, rclonePath } from "./rclone";
+import { driveConfig, rcloneEnv, rclonePath, requireRclone } from "./rclone";
 import {
   type Config, getSecret, home, randomKey, requireSecret, setSecret, type Space, UserError,
 } from "./state";
 
 const port = (config: Config) => 45_600 + config.letter.charCodeAt(0);
+/** Seconds a file must be closed before its upload starts. */
+const WRITE_BACK = 5;
 const inUse = (letter: string) => existsSync(`${letter}:\\`);
 
 /** Talks to the running drive. Returns undefined when it is not running. */
@@ -45,13 +47,13 @@ export interface DriveStatus {
 export async function driveStatus(config: Config): Promise<DriveStatus | undefined> {
   const [stats, uploads] = await Promise.all([
     control<{ diskCache: { bytesUsed: number } }>(config, "vfs/stats"),
-    control<{ queue: { name: string; tries: number; uploading: boolean }[] }>(config, "vfs/queue"),
+    control<{ queue: { name: string; delay: number }[] }>(config, "vfs/queue"),
   ]);
   if (!stats || !uploads) return undefined;
   return {
     pending: await countUnsent(config),
-    // The attempt under way counts as a try, so a first upload shows 1.
-    retrying: uploads.queue.filter((f) => f.tries > (f.uploading ? 1 : 0)).map((f) => f.name),
+    // Only a failure raises the delay. Saving a file again while it uploads does not.
+    retrying: uploads.queue.filter((f) => f.delay > WRITE_BACK).map((f) => f.name),
     cacheBytes: stats.diskCache.bytesUsed,
   };
 }
@@ -127,6 +129,7 @@ async function until(done: () => boolean, seconds: number): Promise<boolean> {
 export async function startDrive(config: Config): Promise<void> {
   if (await isRunning(config)) return waitUntilReady(config);
   if (inUse(config.letter)) throw new UserError(`${config.letter}: is already used by something else.`);
+  await requireRclone();
   if (!(await getSecret("control-password"))) await setSecret("control-password", randomKey());
 
   const cacheDir = join(config.cacheDir, config.letter);
@@ -149,6 +152,7 @@ export async function startDrive(config: Config): Promise<void> {
       "--vfs-cache-max-size", "100Gi",
       "--vfs-cache-min-free-space", "20Gi",
       "--vfs-cache-max-age", "8760h",
+      "--vfs-write-back", `${WRITE_BACK}s`,
       "--vfs-fast-fingerprint",
       "--use-server-modtime",
       // Load the whole folder tree up front and keep it, so browsing never waits on R2.

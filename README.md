@@ -14,7 +14,7 @@ encryption and share links. You pay Cloudflare directly for what you store.
 
 ## Install
 
-Windows 10 or 11, 64 bit. Install [rclone](https://rclone.org) and [WinFsp](https://winfsp.dev) first:
+Windows 10 or 11, 64 bit. Install [rclone](https://rclone.org) 1.68 or newer and [WinFsp](https://winfsp.dev) first:
 
 ```powershell
 winget install Rclone.Rclone

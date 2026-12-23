@@ -11,6 +11,15 @@ export function rclonePath(): string {
   throw new UserError("rclone is missing. Run: winget install Rclone.Rclone");
 }
 
+/** The drive reads its upload queue through a command that rclone 1.68 added. */
+export async function requireRclone(path = rclonePath()): Promise<void> {
+  const child = Bun.spawn([path, "version"], { stdout: "pipe", stderr: "ignore", windowsHide: true });
+  const version = /^rclone v(\d+\.\d+)/.exec(await new Response(child.stdout).text())?.[1];
+  if (version && Bun.semver.order(`${version}.0`, "1.68.0") < 0) {
+    throw new UserError(`rclone ${version} is too old. Run: winget upgrade Rclone.Rclone`);
+  }
+}
+
 const remoteName = (kind: "files" | "trash", space: Space) =>
   `${kind}_${space.bucket.replaceAll("-", "_")}`;
 
