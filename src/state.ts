@@ -15,6 +15,8 @@ export interface Config {
   accessKeyId: string;
   cacheDir: string;
   letter: string;
+  /** The drive's name in Explorer. */
+  label: string;
   spaces: Space[];
 }
 
@@ -28,9 +30,13 @@ export const home =
   process.env.VSTORAGE_HOME ?? join(process.env.LOCALAPPDATA ?? ".", "vstorage");
 const configFile = join(home, "config.json");
 
+export const DEFAULT_LABEL = "Cloud Storage";
+
 export async function findConfig(): Promise<Config | undefined> {
   const file = Bun.file(configFile);
-  return (await file.exists()) ? ((await file.json()) as Config) : undefined;
+  if (!(await file.exists())) return undefined;
+  const saved = (await file.json()) as Config;
+  return { ...saved, label: saved.label ?? DEFAULT_LABEL };
 }
 
 export async function loadConfig(): Promise<Config> {
@@ -71,6 +77,13 @@ export function bucketFor(name: string): string {
     );
   }
   return BUCKET_PREFIX + name.toLowerCase().replace(/[ -]+/g, "-");
+}
+
+export function parseLabel(input: string): string {
+  if (!/^[^\\/:*?"<>|]{1,32}$/.test(input)) {
+    throw new UserError('Drive names have up to 32 characters, without \\ / : * ? " < > or |.');
+  }
+  return input;
 }
 
 export function parseLetter(input: string): string {

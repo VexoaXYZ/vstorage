@@ -2,6 +2,8 @@
   "name": "vstorage",
   "version": "1.0.0",
   "private": true,
+  "description": "Cloudflare R2 as an organised Windows drive",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",

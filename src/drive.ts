@@ -5,8 +5,6 @@ import {
   type Config, getSecret, home, randomKey, requireSecret, setSecret, type Space, UserError,
 } from "./state";
 
-export const DRIVE_LABEL = "Vexoa Storage";
-
 const port = (config: Config) => 45_600 + config.letter.charCodeAt(0);
 const inUse = (letter: string) => existsSync(`${letter}:\\`);
 
@@ -101,10 +99,12 @@ export async function refreshDrive(config: Config, space: Space, path: string, f
   for (let depth = 0; depth <= parts.length; depth++) {
     const dir = [space.name, ...parts.slice(0, depth)].join("/");
     const recursive = String(folder && depth === parts.length);
-    const reply = await control<{ result: Record<string, string> }>(
+    // The change itself is already done, so a failed reload is only worth a hint.
+    const state = await control<{ result: Record<string, string> }>(
       config, "vfs/refresh", { dir, recursive }, 120,
-    );
-    if (reply && reply.result[dir] !== "OK") {
+    ).then((reply) => (reply ? reply.result[dir] : "not running"), () => "failed");
+    if (state === "not running") return;
+    if (state !== "OK") {
       console.log("The drive may show an old view. Fix it with: vstorage unmount, then vstorage mount");
       return;
     }
@@ -136,7 +136,7 @@ export async function startDrive(config: Config): Promise<void> {
   const child = Bun.spawn(
     [
       rclonePath(), "mount", "all:", `${config.letter}:`,
-      "--volname", DRIVE_LABEL,
+      "--volname", config.label,
       "--vfs-cache-mode", "full",
       "--cache-dir", cacheDir,
       "--vfs-cache-max-size", "100Gi",

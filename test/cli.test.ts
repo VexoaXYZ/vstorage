@@ -4,8 +4,9 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withoutPasteMarkers } from "../src/prompt";
 import { rclonePath } from "../src/rclone";
-import { bucketFor, parseLetter } from "../src/state";
+import { bucketFor, parseLabel, parseLetter } from "../src/state";
 
 const ACCOUNT = "a".repeat(32);
 const TOKEN = "test-token";
@@ -152,4 +153,24 @@ test("names and letters are checked", () => {
   expect(() => bucketFor("../dokploy")).toThrow();
   expect(parseLetter("x:")).toBe("X");
   expect(() => parseLetter("C:")).toThrow();
+  expect(parseLabel("My Storage")).toBe("My Storage");
+  expect(() => parseLabel("a\\b")).toThrow();
 });
+
+test("mistyped options and pasted secrets are handled", async () => {
+  const result = await cli("share", "Clients/a.pdf", "--day", "3");
+  expect(result.code).toBe(1);
+  expect(result.err).toContain("vstorage --help");
+  expect(result.err).not.toContain("    at ");
+  expect(withoutPasteMarkers("\x1b[200~token\x1b[201~")).toBe("token");
+});
+
+test("the key reminder still shows after a failed first try", async () => {
+  await Bun.secrets.set({ service, name: "recovery-key", value: "left-from-a-failed-try" });
+  const config = join(home, "config.json");
+  const before = readFileSync(config, "utf8");
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(before), spaces: [] }));
+  expect(await ok("space", "add", "Private", "--encrypt")).toContain("vstorage recovery-key");
+  expect(await ok("space", "add", "Private Two", "--encrypt")).not.toContain("vstorage recovery-key");
+  writeFileSync(config, before);
+}, 60_000);

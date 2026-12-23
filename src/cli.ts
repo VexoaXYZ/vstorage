@@ -4,13 +4,14 @@ import { basename, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Cloudflare, TRASH_DAYS } from "./cloudflare";
 import {
-  addShortcut, countUnsent, DRIVE_LABEL, driveStatus, isRunning, refreshDrive, removeShortcut, requireUploaded, setAutostart,
+  addShortcut, countUnsent, driveStatus, isRunning, refreshDrive, removeShortcut, requireUploaded, setAutostart,
   startDrive, stopDrive,
 } from "./drive";
 import { ask, askHidden } from "./prompt";
 import { Rclone, rclonePath, remote } from "./rclone";
 import {
-  bucketFor, type Config, findConfig, getSecret, keyCheck, loadConfig, parseLetter, randomKey,
+  bucketFor, type Config, DEFAULT_LABEL, findConfig, getSecret, keyCheck, loadConfig, parseLabel,
+  parseLetter, randomKey,
   requireSecret, resolvePath, saveConfig, setSecret, type Space, UserError,
 } from "./state";
 
@@ -48,18 +49,27 @@ interface Manifest {
   keyCheck?: string;
 }
 
-const { values: flags, positionals } = parseArgs({
-  args: Bun.argv.slice(2),
-  allowPositionals: true,
-  options: {
-    archive: { type: "boolean" },
-    encrypt: { type: "boolean" },
-    days: { type: "string" },
-    "at-login": { type: "boolean" },
-    "no-autostart": { type: "boolean" },
-    help: { type: "boolean", short: "h" },
-  },
-});
+function readArguments() {
+  try {
+    return parseArgs({
+      args: Bun.argv.slice(2),
+      allowPositionals: true,
+      options: {
+        archive: { type: "boolean" },
+        encrypt: { type: "boolean" },
+        days: { type: "string" },
+        "at-login": { type: "boolean" },
+        "no-autostart": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+  } catch (error) {
+    console.error(`${(error as Error).message}\nSee: vstorage --help`);
+    process.exit(1);
+  }
+}
+
+const { values: flags, positionals } = readArguments();
 
 function arg(index: number, name: string): string {
   const value = positionals[index];
@@ -97,13 +107,14 @@ async function login() {
     throw new UserError("This PC is already connected to another Cloudflare account.");
   }
   const cacheDir = previous?.cacheDir ?? resolve(await ask("Cache folder", roomiestDrive()));
+  const label = parseLabel(await ask("Drive name", previous?.label ?? DEFAULT_LABEL));
   const token = await askHidden("API token value (hidden)");
   const cloudflare = new Cloudflare(accountId, token);
   const accessKeyId = await cloudflare.verifyToken();
   const buckets = await cloudflare.listBuckets();
 
   const config: Config = {
-    accountId, accessKeyId, cacheDir, letter: previous?.letter ?? "V", spaces: [],
+    accountId, accessKeyId, cacheDir, letter: previous?.letter ?? "V", label, spaces: [],
   };
   // Spaces describe themselves, so a new PC finds them again.
   const rclone = new Rclone(config, token);
@@ -156,7 +167,8 @@ async function spaceAdd() {
 
   let key = space.encrypted ? await getSecret("recovery-key") : undefined;
   const newKey = space.encrypted && !key;
-  if (newKey && config.spaces.some((s) => s.encrypted)) {
+  const firstEncrypted = space.encrypted && !config.spaces.some((s) => s.encrypted);
+  if (newKey && !firstEncrypted) {
     throw new UserError("The key for your encrypted spaces is missing. Run: vstorage login");
   }
   if (newKey) {
@@ -184,8 +196,8 @@ async function spaceAdd() {
   }
   await saveConfig(next);
   console.log(`Added ${name}.`);
-  if (newKey) {
-    console.log("Encrypted with a new key. Run vstorage recovery-key and save it in your password manager.");
+  if (firstEncrypted) {
+    console.log("This space is encrypted. Run vstorage recovery-key and save it in your password manager.");
   }
   await reconnect(next);
 }
@@ -270,7 +282,7 @@ async function mount() {
       await Bun.sleep(10_000);
     }
   }
-  console.log(`${config.letter}: is connected (${DRIVE_LABEL}).`);
+  console.log(`${config.letter}: is connected (${config.label}).`);
   for (const space of config.spaces) {
     if (space.letter && !existsSync(`${space.letter}:\\`)) await addShortcut(config, space, space.letter);
   }
@@ -321,7 +333,7 @@ async function status() {
     ? `${state.pending} still uploading, keep your local copies`
     : "everything uploaded";
   const failed = state.failed ? `, ${state.failed} failed` : "";
-  console.log(`${config.letter}: ${DRIVE_LABEL}: ${uploads}${failed}, cache ${size(state.cacheBytes)}`);
+  console.log(`${config.letter}: ${config.label}: ${uploads}${failed}, cache ${size(state.cacheBytes)}`);
 }
 
 async function push() {

@@ -11,6 +11,9 @@ export async function ask(question: string, fallback?: string): Promise<string> 
   }
 }
 
+/** Terminals can wrap pasted text in markers, which are not part of the secret. */
+export const withoutPasteMarkers = (text: string) => text.replace(/\x1b\[20[01]~/g, "");
+
 /** Reads a line without echoing it. */
 export async function askHidden(question: string): Promise<string> {
   const { stdin, stdout } = process;
@@ -25,11 +28,10 @@ export async function askHidden(question: string): Promise<string> {
     return await new Promise<string>((done, cancel) => {
       let value = "";
       const onData = (chunk: string) => {
-        // Terminals can wrap pasted text in these markers.
-        for (const char of chunk.replace(/\x1b\[20[01]~/g, "")) {
+        for (const char of chunk) {
           if (char === "\r" || char === "\n") {
             stdin.off("data", onData);
-            return done(value.trim());
+            return done(withoutPasteMarkers(value).trim());
           }
           if (char === "\x03") {
             stdin.off("data", onData);
