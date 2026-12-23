@@ -11,8 +11,14 @@ export async function ask(question: string, fallback?: string): Promise<string> 
   }
 }
 
-/** Terminals can wrap pasted text in markers, which are not part of the secret. */
-export const withoutPasteMarkers = (text: string) => text.replace(/\x1b\[20[01]~/g, "");
+/**
+ * Adds one typed character. Terminals can wrap pasted text in markers, which
+ * are dropped as soon as they are complete so Backspace never meets one.
+ */
+export const typeCharacter = (value: string, char: string) =>
+  char === "\b" || char === "\x7f"
+    ? value.slice(0, -1)
+    : (value + char).replace(/\x1b\[20[01]~$/, "");
 
 /** Reads a line without echoing it. */
 export async function askHidden(question: string): Promise<string> {
@@ -31,13 +37,13 @@ export async function askHidden(question: string): Promise<string> {
         for (const char of chunk) {
           if (char === "\r" || char === "\n") {
             stdin.off("data", onData);
-            return done(withoutPasteMarkers(value).trim());
+            return done(value.trim());
           }
           if (char === "\x03") {
             stdin.off("data", onData);
             return cancel(new UserError("Cancelled."));
           }
-          value = char === "\b" || char === "\x7f" ? value.slice(0, -1) : value + char;
+          value = typeCharacter(value, char);
         }
       };
       stdin.on("data", onData);

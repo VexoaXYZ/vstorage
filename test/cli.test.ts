@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { withoutPasteMarkers } from "../src/prompt";
+import { typeCharacter } from "../src/prompt";
 import { rclonePath } from "../src/rclone";
 import { bucketFor, parseLabel, parseLetter } from "../src/state";
 
@@ -162,7 +162,9 @@ test("mistyped options and pasted secrets are handled", async () => {
   expect(result.code).toBe(1);
   expect(result.err).toContain("vstorage --help");
   expect(result.err).not.toContain("    at ");
-  expect(withoutPasteMarkers("\x1b[200~token\x1b[201~")).toBe("token");
+  const typed = (keys: string) => [...keys].reduce(typeCharacter, "");
+  expect(typed("\x1b[200~token\x1b[201~")).toBe("token");
+  expect(typed("\x1b[200~token\x1b[201~\x7fs")).toBe("tokes");
 });
 
 test("the key reminder still shows after a failed first try", async () => {
