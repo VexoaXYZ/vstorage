@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, statSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { driveConfig, rcloneEnv, rclonePath } from "./rclone";
 import {
@@ -37,19 +37,23 @@ export const isRunning = async (config: Config) => !!(await control(config, "rc/
 
 export interface DriveStatus {
   pending: number;
-  failed: number;
+  /** Files whose last upload attempt failed. The drive keeps trying them. */
+  retrying: string[];
   cacheBytes: number;
 }
 
 export async function driveStatus(config: Config): Promise<DriveStatus | undefined> {
-  const stats = await control<{ diskCache: { erroredFiles: number; bytesUsed: number } }>(config, "vfs/stats");
-  return (
-    stats && {
-      pending: await countUnsent(config),
-      failed: stats.diskCache.erroredFiles,
-      cacheBytes: stats.diskCache.bytesUsed,
-    }
-  );
+  const [stats, uploads] = await Promise.all([
+    control<{ diskCache: { bytesUsed: number } }>(config, "vfs/stats"),
+    control<{ queue: { name: string; tries: number; uploading: boolean }[] }>(config, "vfs/queue"),
+  ]);
+  if (!stats || !uploads) return undefined;
+  return {
+    pending: await countUnsent(config),
+    // The attempt under way counts as a try, so a first upload shows 1.
+    retrying: uploads.queue.filter((f) => f.tries > (f.uploading ? 1 : 0)).map((f) => f.name),
+    cacheBytes: stats.diskCache.bytesUsed,
+  };
 }
 
 /**
@@ -129,6 +133,9 @@ export async function startDrive(config: Config): Promise<void> {
   mkdirSync(cacheDir, { recursive: true });
   mkdirSync(home, { recursive: true });
   const logFile = join(home, `drive-${config.letter}.log`);
+  // The last run's log explains uploads that were failing before a reconnect. Copied,
+  // not renamed, because the last run may still be closing it.
+  if (existsSync(logFile)) copyFileSync(logFile, `${logFile}.old`);
   closeSync(openSync(logFile, "w"));
   const configFile = join(home, "rclone.conf");
   await Bun.write(configFile, driveConfig(config));
@@ -148,6 +155,9 @@ export async function startDrive(config: Config): Promise<void> {
       "--vfs-refresh",
       "--dir-cache-time", "8760h",
       "--transfers", "16",
+      // Replacing a file in parts makes rclone's combine remote write to the wrong path
+      // (rclone issue 10654). 5115 MiB is the most R2 takes in one part.
+      "--s3-upload-cutoff", "5115Mi",
       "--rc", "--rc-addr", `127.0.0.1:${port(config)}`,
       "--log-file", logFile, "--log-level", "NOTICE",
     ],

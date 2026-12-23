@@ -64,6 +64,11 @@ Run `vstorage --help` for every command.
 - Deleting in Explorer is permanent. Only `vstorage rm` uses the trash.
 - Files copied to the drive land in the local cache first. Check `vstorage status` before
   deleting your own copy.
+- `vstorage status` names every file that failed to upload and is being retried, and where the
+  reason is logged.
+- Do not replace a file of 5 GB or more on the drive: a bug in rclone
+  ([#10654](https://github.com/rclone/rclone/issues/10654)) puts the new version in the wrong
+  folder. Use `vstorage push` for those. New files are not affected.
 - The local cache holds recently used files unencrypted, including ones from encrypted spaces.
 - The folder tree is loaded when the drive connects and then kept in memory, so browsing is
   instant. Changes made from another PC or the Cloudflare dashboard show up after

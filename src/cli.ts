@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { existsSync, statfsSync, statSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Cloudflare, TRASH_DAYS } from "./cloudflare";
 import {
@@ -10,7 +10,7 @@ import {
 import { ask, askHidden } from "./prompt";
 import { Rclone, rclonePath, remote } from "./rclone";
 import {
-  bucketFor, type Config, DEFAULT_LABEL, findConfig, getSecret, keyCheck, loadConfig, parseLabel,
+  bucketFor, type Config, DEFAULT_LABEL, findConfig, getSecret, home, keyCheck, loadConfig, parseLabel,
   parseLetter, randomKey,
   requireSecret, resolvePath, saveConfig, setSecret, type Space, UserError,
 } from "./state";
@@ -332,8 +332,11 @@ async function status() {
   const uploads = state.pending
     ? `${state.pending} still uploading, keep your local copies`
     : "everything uploaded";
-  const failed = state.failed ? `, ${state.failed} failed` : "";
-  console.log(`${config.letter}: ${config.label}: ${uploads}${failed}, cache ${size(state.cacheBytes)}`);
+  console.log(`${config.letter}: ${config.label}: ${uploads}, cache ${size(state.cacheBytes)}`);
+  if (!state.retrying.length) return;
+  console.log(`\nFailed at least once and being retried:\n${state.retrying.map((name) => `  ${name}`).join("\n")}`);
+  console.log(`The reason is in ${join(home, `drive-${config.letter}.log`)}`);
+  process.exitCode = 1;
 }
 
 async function push() {
